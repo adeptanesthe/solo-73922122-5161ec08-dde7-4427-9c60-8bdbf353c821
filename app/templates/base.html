@@ -33,6 +33,7 @@
   {% if s is defined %}
   <nav class="navtabs">
     <a href="{{ url_for('web.overview', code=s.scenario.code) }}" class="{{ 'active' if active_nav=='overview' }}">链与余额总览</a>
+    <a href="{{ url_for('web.mining_page', code=s.scenario.code) }}" class="{{ 'active' if active_nav=='mining' }}">挖矿任务</a>
     <a href="{{ url_for('web.blocks_page', code=s.scenario.code) }}" class="{{ 'active' if active_nav=='blocks' }}">逐块分成</a>
     <a href="{{ url_for('web.balances_page', code=s.scenario.code) }}" class="{{ 'active' if active_nav=='balances' }}">矿工余额 / 付款</a>
     <a href="{{ url_for('web.payments_page', code=s.scenario.code) }}" class="{{ 'active' if active_nav=='payments' }}">付款流水</a>

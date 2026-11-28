@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS state (
     tip_block_id INTEGER REFERENCES blocks(id),
     conf_k        INTEGER NOT NULL,
     window_n      INTEGER NOT NULL,
+    round_no      INTEGER NOT NULL DEFAULT 1,   -- 演练轮次：每次重置 +1，挖矿任务按轮次绑定
     updated_at    TEXT NOT NULL
 );
 
@@ -112,6 +113,31 @@ CREATE TABLE IF NOT EXISTS payments (
     created_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_payments_scenario ON payments(scenario_code, id);
+
+-- 挖矿任务单：领单时绑定演练轮次 / 链尖父块 / 最新份额截止号；
+-- 搜索进度与已找到的解都落库，服务重启后续算、可取回。
+CREATE TABLE IF NOT EXISTS mining_tasks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    scenario_code   TEXT NOT NULL,
+    task_no         INTEGER NOT NULL,            -- 场景内递增任务号
+    round_no        INTEGER NOT NULL,            -- 领单时的演练轮次
+    reward_sats     INTEGER NOT NULL CHECK (reward_sats > 0),
+    parent_block_id INTEGER NOT NULL REFERENCES blocks(id),
+    parent_label    TEXT NOT NULL,               -- 领单时父块标签（参与摘要，快照保存）
+    parent_height   INTEGER NOT NULL,
+    cutoff          INTEGER NOT NULL,            -- 领单时最新份额序号
+    status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'solved')),
+    progress_nonce  INTEGER NOT NULL DEFAULT 0,  -- 已保存的搜索进度（已检到该 nonce）
+    best_nonce      INTEGER,                     -- 已找到的解
+    best_digest     TEXT,
+    block_id        INTEGER REFERENCES blocks(id), -- 解登记出的奖励块（每任务至多一个）
+    created_at      TEXT NOT NULL,
+    solved_at       TEXT,
+    updated_at      TEXT NOT NULL,
+    UNIQUE(scenario_code, task_no)
+);
+CREATE INDEX IF NOT EXISTS idx_mining_tasks_scenario
+    ON mining_tasks(scenario_code, task_no);
 """
 
 
@@ -133,3 +159,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 def create_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # 兼容旧库：state 表可能还没有 round_no 列。
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(state)")}
+    if "round_no" not in cols:
+        conn.execute("ALTER TABLE state ADD COLUMN round_no INTEGER NOT NULL DEFAULT 1")

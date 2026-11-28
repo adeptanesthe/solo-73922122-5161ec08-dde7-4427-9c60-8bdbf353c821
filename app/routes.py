@@ -78,6 +78,12 @@ def ops_page(code: str):
     return render_template("ops.html", s=snap, active_nav="ops")
 
 
+@bp.route("/scenario/<code>/mining")
+def mining_page(code: str):
+    snap = _snapshot_or_404(code)
+    return render_template("mining.html", s=snap, active_nav="mining")
+
+
 # --------------------------------------------------------------------------- #
 # 表单写操作（PRG）
 # --------------------------------------------------------------------------- #
@@ -143,6 +149,29 @@ def ui_reset(code: str):
     except (ValidationError, NotFoundError) as e:
         flash(str(e), "err")
     return redirect(_safe_next(code))
+
+
+@bp.post("/ui/scenario/<code>/mining/claim")
+def ui_mining_claim(code: str):
+    try:
+        result = engine.cmd_claim_task(
+            db_path(), code, request.form.get("reward_sats"))
+        flash(result["message"], "ok")
+    except (ValidationError, NotFoundError) as e:
+        flash(str(e), "err")
+    return redirect(_safe_next(code, "mining_page"))
+
+
+@bp.post("/ui/scenario/<code>/mining/<int:task_no>/submit")
+def ui_mining_submit(code: str, task_no: int):
+    try:
+        result = engine.cmd_submit_solution(
+            db_path(), code, task_no, request.form.get("nonce"))
+        category = "warn" if result.get("rejected") else "ok"
+        flash(result["message"], category)
+    except (ValidationError, NotFoundError) as e:
+        flash(str(e), "err")
+    return redirect(_safe_next(code, "mining_page"))
 
 
 # --------------------------------------------------------------------------- #
@@ -214,6 +243,41 @@ def api_pay_all(code: str):
 @bp.post("/api/scenario/<code>/reset")
 def api_reset(code: str):
     return _json_command(code, lambda: engine.cmd_reset(db_path(), code))
+
+
+@bp.get("/api/scenario/<code>/mining")
+def api_mining_list(code: str):
+    conn = connect(db_path())
+    try:
+        snap = engine.build_snapshot(conn, code)
+        return jsonify(ok=True, mining=snap["mining"], tasks=snap["mining_tasks"])
+    except NotFoundError as e:
+        return jsonify(ok=False, error=str(e)), 404
+    finally:
+        conn.close()
+
+
+@bp.post("/api/scenario/<code>/mining/claim")
+def api_mining_claim(code: str):
+    data = request.get_json(silent=True) or {}
+    reward = data.get("reward_sats", request.form.get("reward_sats"))
+    return _json_command(code, lambda: engine.cmd_claim_task(db_path(), code, reward))
+
+
+@bp.post("/api/scenario/<code>/mining/<int:task_no>/progress")
+def api_mining_progress(code: str, task_no: int):
+    data = request.get_json(silent=True) or {}
+    nonce = data.get("nonce", request.form.get("nonce"))
+    return _json_command(
+        code, lambda: engine.cmd_mining_progress(db_path(), code, task_no, nonce))
+
+
+@bp.post("/api/scenario/<code>/mining/<int:task_no>/submit")
+def api_mining_submit(code: str, task_no: int):
+    data = request.get_json(silent=True) or {}
+    nonce = data.get("nonce", request.form.get("nonce"))
+    return _json_command(
+        code, lambda: engine.cmd_submit_solution(db_path(), code, task_no, nonce))
 
 
 # --------------------------------------------------------------------------- #

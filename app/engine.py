@@ -17,10 +17,13 @@ from pathlib import Path
 from typing import Optional
 
 from .core import (
+    MINING_DIFFICULTY_PREFIX,
     Allocation,
     canonical_chain,
     confirmations,
+    digest_meets_difficulty,
     largest_remainder_allocation,
+    mining_digest,
     window_sequences,
 )
 from .db import connect, create_schema
@@ -520,8 +523,17 @@ def cmd_reset(db_path, code: str) -> dict:
         conn = connect(db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT round_no FROM state WHERE scenario_code=?", (code,)
+            ).fetchone()
+            prev_round = int(row["round_no"]) if row and row["round_no"] else 0
             delete_dynamic_data(conn, code)
             load_static_data(conn, spec)
+            # 演练轮次 +1：重置后旧任务的解一律拒收（任务单已清空，轮次号是第二道防线）。
+            conn.execute(
+                "UPDATE state SET round_no=? WHERE scenario_code=?",
+                (prev_round + 1, code),
+            )
             cur = conn.execute(
                 """INSERT INTO ops(scenario_code, kind, payload, status, message, created_at)
                    VALUES(?, 'reset', '{}', 'applied', '重置为初始合成数据', ?)""",
@@ -530,12 +542,257 @@ def cmd_reset(db_path, code: str) -> dict:
             op_id = cur.lastrowid
             changes = reconcile(conn, code, op_id)
             conn.commit()
-            return {"op_id": op_id, "message": "场景已重置", "changes": changes}
+            return {"op_id": op_id, "message": "场景已重置", "changes": changes,
+                    "round_no": prev_round + 1}
         except Exception:
             conn.rollback()
             raise
         finally:
             conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# 挖矿任务：领单 → 浏览器搜索 nonce → 提交验证 → 登记奖励块
+# --------------------------------------------------------------------------- #
+MAX_REWARD_SATS = 1_000_000_000
+MAX_NONCE = 2**63 - 1
+
+
+def _as_int(value, what: str) -> int:
+    if isinstance(value, bool):
+        raise ValidationError(f"{what} 必须是整数")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValidationError(f"{what} 必须是整数")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValidationError(f"{what} 必须是整数")
+
+
+def _get_task(conn, code: str, task_no: int):
+    t = conn.execute(
+        "SELECT * FROM mining_tasks WHERE scenario_code=? AND task_no=?",
+        (code, task_no),
+    ).fetchone()
+    if t is None:
+        raise NotFoundError(f"挖矿任务 #{task_no} 不存在（样例可能已重置，旧任务的解一律拒收）")
+    return t
+
+
+def _task_dict(t, block_label=None) -> dict:
+    return {
+        "task_no": t["task_no"],
+        "round_no": int(t["round_no"]),
+        "reward_sats": int(t["reward_sats"]),
+        "parent_block_id": t["parent_block_id"],
+        "parent_label": t["parent_label"],
+        "parent_height": int(t["parent_height"]),
+        "cutoff": int(t["cutoff"]),
+        "status": t["status"],
+        "progress_nonce": int(t["progress_nonce"]),
+        "best_nonce": t["best_nonce"],
+        "best_digest": t["best_digest"],
+        "block_id": t["block_id"],
+        "block_label": block_label,
+        "created_at": t["created_at"],
+        "solved_at": t["solved_at"],
+    }
+
+
+def cmd_claim_task(db_path, code: str, reward_sats) -> dict:
+    """值班员领单：绑定当前演练轮次、链尖（父块）与最新份额序号。"""
+    reward = _as_int(reward_sats, "奖励")
+    if reward < 1:
+        raise ValidationError("奖励必须是正整数聪（≥ 1）")
+    if reward > MAX_REWARD_SATS:
+        raise ValidationError(f"奖励过大（上限 {MAX_REWARD_SATS:,} 聪）")
+
+    def handle(conn, op_id):
+        state = get_state(conn, code)
+        tip = conn.execute(
+            "SELECT * FROM blocks WHERE id=?", (state["tip_block_id"],)
+        ).fetchone()
+        if tip is None:
+            raise ValidationError("当前链尖不存在，请重置场景")
+        cutoff = int(conn.execute(
+            "SELECT COALESCE(MAX(seq),0) AS s FROM shares WHERE scenario_code=?",
+            (code,),
+        ).fetchone()["s"])
+        if cutoff < 1:
+            raise ValidationError("场景还没有份额，无法确定份额截止号")
+        task_no = int(conn.execute(
+            "SELECT COALESCE(MAX(task_no),0)+1 AS t FROM mining_tasks "
+            "WHERE scenario_code=?", (code,),
+        ).fetchone()["t"])
+        ts = now_iso()
+        conn.execute(
+            """INSERT INTO mining_tasks
+               (scenario_code, task_no, round_no, reward_sats, parent_block_id,
+                parent_label, parent_height, cutoff, status, progress_nonce,
+                created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?, 'open', 0, ?, ?)""",
+            (code, task_no, int(state["round_no"]), reward, tip["id"],
+             tip["label"], int(tip["height"]), cutoff, ts, ts),
+        )
+        return {
+            "message": (
+                f"已领取挖矿任务 #{task_no}：奖励 {reward:,} 聪，绑定演练轮次 "
+                f"#{state['round_no']}、父块 {tip['label']}（高度 {tip['height']}）、"
+                f"份额截止号 #{cutoff}；搜索进度会随时保存，重启后可续算"
+            ),
+            "task_no": task_no,
+            "round_no": int(state["round_no"]),
+            "reward_sats": reward,
+            "parent_label": tip["label"],
+            "parent_height": int(tip["height"]),
+            "cutoff": cutoff,
+            "difficulty": MINING_DIFFICULTY_PREFIX,
+        }
+
+    return run_write(db_path, code, "mine_claim", {"reward_sats": reward}, handle)
+
+
+def cmd_mining_progress(db_path, code: str, task_no, nonce) -> dict:
+    """保存搜索进度（已检到的 nonce）。重启后从该进度续算。"""
+    task_no = _as_int(task_no, "任务号")
+    nonce = _as_int(nonce, "nonce")
+    if nonce < 0 or nonce > MAX_NONCE:
+        raise ValidationError(f"nonce 必须在 0 .. {MAX_NONCE} 之间")
+
+    def handle(conn, op_id):
+        t = _get_task(conn, code, task_no)
+        saved = int(t["progress_nonce"])
+        if t["status"] == "open" and nonce > saved:
+            conn.execute(
+                "UPDATE mining_tasks SET progress_nonce=?, updated_at=? WHERE id=?",
+                (nonce, now_iso(), t["id"]),
+            )
+            saved = nonce
+        return {
+            "message": f"任务 #{task_no} 进度已保存：已检到 nonce {saved:,}",
+            "task_no": task_no,
+            "status": t["status"],
+            "progress_nonce": saved,
+        }
+
+    return run_write(db_path, code, "mine_progress",
+                     {"task_no": task_no, "nonce": nonce}, handle)
+
+
+def cmd_submit_solution(db_path, code: str, task_no, nonce) -> dict:
+    """校验 nonce；有效则在领单时的父块下登记奖励块（每任务仅一块，幂等）。
+
+    父块仍是当前链尖：推进链尖并按现行 K/N 对账分账；
+    否则新块留在树上，等值班员手动切入。
+    登记过程中任何失败都会整体回滚：区块树、链尖、账本照旧。
+    """
+    task_no = _as_int(task_no, "任务号")
+    nonce = _as_int(nonce, "nonce")
+    if nonce < 0 or nonce > MAX_NONCE:
+        raise ValidationError(f"nonce 必须在 0 .. {MAX_NONCE} 之间")
+
+    def handle(conn, op_id):
+        t = _get_task(conn, code, task_no)
+        state = get_state(conn, code)
+
+        if int(t["round_no"]) != int(state["round_no"]):
+            return {
+                "rejected": True,
+                "message": f"任务 #{task_no} 属于演练轮次 #{t['round_no']}，"
+                           f"当前已是轮次 #{state['round_no']}（样例已重置），旧任务的解拒收",
+            }
+
+        if t["status"] == "solved":
+            blk = conn.execute(
+                "SELECT * FROM blocks WHERE id=?", (t["block_id"],)
+            ).fetchone()
+            label = blk["label"] if blk else None
+            return {
+                "already_registered": True,
+                "task_no": task_no,
+                "block_id": t["block_id"],
+                "block_label": label,
+                "best_nonce": t["best_nonce"],
+                "best_digest": t["best_digest"],
+                "tip_advanced": False,
+                "message": f"任务 #{task_no} 此前已出块（nonce={t['best_nonce']}），"
+                           f"同一任务只登记一个块，原样重交返回原区块 {label}",
+            }
+
+        digest = mining_digest(task_no, t["parent_label"], int(t["reward_sats"]),
+                               int(t["cutoff"]), nonce)
+        if not digest_meets_difficulty(digest):
+            return {
+                "rejected": True,
+                "task_no": task_no,
+                "nonce": nonce,
+                "digest": digest,
+                "message": f"nonce={nonce} 的摘要 {digest[:16]}… 不以 "
+                           f"{MINING_DIFFICULTY_PREFIX} 开头，拒收；区块树、链尖、账本照旧",
+            }
+
+        parent = conn.execute(
+            "SELECT * FROM blocks WHERE id=? AND scenario_code=?",
+            (t["parent_block_id"], code),
+        ).fetchone()
+        if parent is None:
+            raise ValidationError("领单时的父块已不存在，登记失败（未改动任何状态）")
+
+        label = f"⛏{task_no}"
+        dup = conn.execute(
+            "SELECT 1 FROM blocks WHERE scenario_code=? AND label=?", (code, label)
+        ).fetchone()
+        if dup:
+            raise ValidationError(f"区块标签 {label} 已存在，登记失败（未改动任何状态）")
+
+        ts = now_iso()
+        cur = conn.execute(
+            """INSERT INTO blocks(scenario_code, label, parent_id, height,
+                                  reward_sats, cutoff, note)
+               VALUES(?,?,?,?,?,?,?)""",
+            (code, label, parent["id"], int(parent["height"]) + 1,
+             int(t["reward_sats"]), int(t["cutoff"]),
+             f"挖矿任务 #{task_no} 奖励块 · nonce={nonce} · 摘要 {digest[:16]}…"),
+        )
+        block_id = cur.lastrowid
+        conn.execute(
+            """UPDATE mining_tasks
+               SET status='solved', best_nonce=?, best_digest=?, block_id=?,
+                   progress_nonce=MAX(progress_nonce, ?), solved_at=?, updated_at=?
+               WHERE id=?""",
+            (nonce, digest, block_id, nonce, ts, ts, t["id"]),
+        )
+
+        tip_advanced = int(state["tip_block_id"]) == int(parent["id"])
+        changes = None
+        if tip_advanced:
+            conn.execute(
+                "UPDATE state SET tip_block_id=?, updated_at=? WHERE scenario_code=?",
+                (block_id, ts, code),
+            )
+            changes = reconcile(conn, code, op_id)
+            message = (
+                f"nonce={nonce} 验证通过（摘要 {digest[:16]}…）：奖励块 {label} 登记在 "
+                f"{parent['label']} 之下；父块仍是当前链尖，已推进链尖并按现行参数分账"
+            )
+        else:
+            message = (
+                f"nonce={nonce} 验证通过（摘要 {digest[:16]}…）：奖励块 {label} 登记在 "
+                f"{parent['label']} 之下；父块已不是当前链尖，新块留在树上，可手动选作链尖"
+            )
+        return {
+            "task_no": task_no,
+            "nonce": nonce,
+            "digest": digest,
+            "block_id": block_id,
+            "block_label": label,
+            "tip_advanced": tip_advanced,
+            "changes": changes,
+            "message": message,
+        }
+
+    return run_write(db_path, code, "mine_submit",
+                     {"task_no": task_no, "nonce": nonce}, handle)
 
 
 # --------------------------------------------------------------------------- #
@@ -705,6 +962,21 @@ def _build_snapshot_locked(conn, code: str) -> dict:
         shares_view.append({"seq": sr["seq"], "miner_no": sr["miner_no"],
                             "miner_id": sr["miner_id"]})
 
+    # 挖矿任务（含进度与已找到的解，重启后从此处恢复 / 取回）
+    label_by_id = {b["id"]: b["label"] for b in block_rows}
+    mining_tasks = []
+    for t in conn.execute(
+        "SELECT * FROM mining_tasks WHERE scenario_code=? ORDER BY task_no DESC",
+        (code,),
+    ).fetchall():
+        td = _task_dict(t, block_label=label_by_id.get(t["block_id"]))
+        td["parent_is_tip"] = bool(t["parent_block_id"] == state["tip_block_id"])
+        td["block_on_chain"] = bool(t["block_id"] in chain_ids) if t["block_id"] else False
+        td["block_is_tip"] = bool(t["block_id"] == state["tip_block_id"]) if t["block_id"] else False
+        mining_tasks.append(td)
+
+    max_share_seq = max((sr["seq"] for sr in share_rows), default=0)
+
     return {
         "scenario": scenario,
         "state": state_d,
@@ -726,4 +998,11 @@ def _build_snapshot_locked(conn, code: str) -> dict:
         "ops": ops,
         "totals": totals,
         "invariant_ok": invariant_ok,
+        "mining_tasks": mining_tasks,
+        "mining": {
+            "difficulty": MINING_DIFFICULTY_PREFIX,
+            "round_no": int(state["round_no"]),
+            "max_share_seq": max_share_seq,
+            "open_count": sum(1 for t in mining_tasks if t["status"] == "open"),
+        },
     }

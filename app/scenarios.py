@@ -159,7 +159,7 @@ def load_static_data(conn: sqlite3.Connection, spec: dict) -> None:
 def delete_dynamic_data(conn: sqlite3.Connection, code: str) -> None:
     """清空某场景的演练数据（保留 scenarios 定义），用于重置。"""
     for table in (
-        "payments", "journal", "block_settlements", "ops",
+        "payments", "journal", "block_settlements", "ops", "mining_tasks",
         "state", "shares", "blocks", "miners",
     ):
         conn.execute(f"DELETE FROM {table} WHERE scenario_code = ?", (code,))

@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block title %}挖矿任务 · {{ s.scenario.name }}{% endblock %}
+{% block content %}
+
+<div class="panel">
+  <h2>领取挖矿任务（值班员领单）</h2>
+  <p class="muted small" style="margin-top:0">
+    领单即把任务绑定到：<b>当前演练轮次 #{{ s.mining.round_no }}</b>、当前链尖
+    <b>{{ s.state.tip_label }}</b>（高度 {{ s.tip_height }}，作为新块父块）、
+    最新份额序号 <b>#{{ s.mining.max_share_seq }}</b>（作为份额截止号）。
+    领单之后照常换链、调参、付款都不影响本任务的绑定；
+    找到解后，奖励块登记在<b>领单时的父块</b>之下。
+  </p>
+  <form class="toolbar" method="post" action="{{ url_for('web.ui_mining_claim', code=s.scenario.code) }}">
+    <input type="hidden" name="next" value="{{ request.path }}">
+    <div class="field">
+      <label for="reward_sats">奖励（正整数聪）</label>
+      <input id="reward_sats" name="reward_sats" type="number" min="1" max="1000000000"
+             step="1" required placeholder="例如 500" style="width:140px">
+    </div>
+    <button class="btn">📋 领取任务单</button>
+    <span class="small muted">当前未出块任务 {{ s.mining.open_count }} 个。</span>
+  </form>
+</div>
+
+<div class="panel">
+  <h2>验证规则（可用任意 SHA-256 工具复核）</h2>
+  <p class="small" style="margin-bottom:6px">
+    对每个候选 nonce（非负整数），计算下式的十六进制摘要，须以
+    <b class="mono">{{ s.mining.difficulty }}</b> 开头：
+  </p>
+  <div class="formula">SHA256("任务号|父块|奖励|份额截止号|nonce")</div>
+  <p class="small muted" style="margin-top:8px">
+    例：任务 #1、父块 A3、奖励 500、截止号 10、nonce 12345 →
+    <span class="mono">printf '1|A3|500|10|12345' | sha256sum</span>。
+    搜索在浏览器本地进行，进度会定期保存到服务器：服务重启后从已保存的 nonce 续算，
+    已找到的解（nonce 与摘要）也持久保存、随时可取回。
+  </p>
+</div>
+
+{% for t in s.mining_tasks if t.status == 'open' %}
+<div class="panel miner" id="miner-{{ t.task_no }}"
+     data-code="{{ s.scenario.code }}"
+     data-task-no="{{ t.task_no }}"
+     data-parent="{{ t.parent_label }}"
+     data-reward="{{ t.reward_sats }}"
+     data-cutoff="{{ t.cutoff }}"
+     data-progress="{{ t.progress_nonce }}">
+  <h2 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+    ⛏ 任务 #{{ t.task_no }} — 搜索 nonce
+    <span class="badge info">奖励 {{ t.reward_sats|sats }} 聪</span>
+  </h2>
+  <div class="small muted">
+    绑定：演练轮次 #{{ t.round_no }} · 父块 {{ t.parent_label }}（高度 {{ t.parent_height }}）·
+    份额截止号 #{{ t.cutoff }} · 已保存进度 nonce ≤ <b class="mono saved-progress">{{ t.progress_nonce }}</b>
+    {% if not t.parent_is_tip %}· <span class="badge warn">父块已非当前链尖，出块后将留在树上</span>{% endif %}
+  </div>
+  <div class="toolbar" style="margin-top:10px">
+    <button type="button" class="btn start-btn">▶ 开始搜索</button>
+    <button type="button" class="btn secondary pause-btn" disabled>⏸ 暂停并保存进度</button>
+    <span class="small muted">搜索期间可照常切换链尖、调整 K/N、付款。</span>
+  </div>
+  <div class="miner-stats mono">
+    <span>状态：<b class="m-state">待命</b></span>
+    <span>当前 nonce：<b class="cur-nonce">—</b></span>
+    <span>本次已试：<b class="tried">0</b></span>
+    <span>算力：<b class="rate">0</b> H/s</span>
+  </div>
+  <div class="small mono muted" style="margin-top:4px">当前摘要：<span class="cur-digest">—</span></div>
+  <div class="miner-result" style="margin-top:8px"></div>
+  <form class="toolbar" method="post" style="margin-top:10px"
+        action="{{ url_for('web.ui_mining_submit', code=s.scenario.code, task_no=t.task_no) }}">
+    <input type="hidden" name="next" value="{{ request.path }}">
+    <div class="field">
+      <label>手动提交 nonce</label>
+      <input name="nonce" type="number" min="0" step="1" required style="width:140px">
+    </div>
+    <button class="btn sm">提交验证</button>
+  </form>
+</div>
+{% endfor %}
+
+<div class="panel">
+  <h2>任务清单</h2>
+  {% if s.mining_tasks %}
+  <div class="table-scroll">
+  <table class="grid">
+    <thead>
+      <tr>
+        <th>任务号</th><th>轮次</th><th class="num">奖励(聪)</th><th>父块</th>
+        <th class="num">截止号</th><th>状态</th><th class="num">已保存进度</th>
+        <th>解（nonce / 摘要）</th><th>登记块</th><th>时间 (UTC)</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in s.mining_tasks %}
+      <tr>
+        <td class="mono"><b>#{{ t.task_no }}</b></td>
+        <td class="mono">#{{ t.round_no }}</td>
+        <td class="num">{{ t.reward_sats|sats }}</td>
+        <td>
+          <span class="mono">{{ t.parent_label }}</span>
+          <span class="muted small">高度 {{ t.parent_height }}</span>
+          {% if t.parent_is_tip %}<span class="badge info">当前链尖</span>{% endif %}
+        </td>
+        <td class="num mono">#{{ t.cutoff }}</td>
+        <td>
+          {% if t.status == 'solved' %}<span class="badge ok">✅ 已出块</span>
+          {% else %}<span class="badge warn">🔎 寻找中</span>{% endif %}
+        </td>
+        <td class="num mono">{{ t.progress_nonce }}</td>
+        <td class="small mono">
+          {% if t.best_nonce is not none %}
+            nonce={{ t.best_nonce }}<br>
+            <span class="muted" title="{{ t.best_digest }}">{{ t.best_digest[:20] }}…</span>
+          {% else %}—{% endif %}
+        </td>
+        <td>
+          {% if t.block_label %}
+            <span class="mono"><b>{{ t.block_label }}</b></span>
+            {% if t.block_is_tip %}<span class="badge info">当前链尖</span>
+            {% elif t.block_on_chain %}<span class="badge ok">在主链</span>
+            {% else %}<span class="badge gray">在树上·未入主链</span>{% endif %}
+          {% else %}—{% endif %}
+        </td>
+        <td class="small mono muted">
+          {{ t.created_at }}{% if t.solved_at %}<br>出块 {{ t.solved_at }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="muted">还没有挖矿任务。在上方填写奖励领取第一张任务单。</p>
+  {% endif %}
+</div>
+
+<script>
+  window.MINING_DIFFICULTY = {{ s.mining.difficulty | tojson }};
+</script>
+<script src="{{ url_for('static', filename='mining.js') }}"></script>
+{% endblock %}

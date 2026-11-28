@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""对运行中的网站做端到端试跑：切链、付款、拒绝、并发一致性、页面渲染。
+"""对运行中的网站做端到端试跑：切链、付款、拒绝、并发一致性、页面渲染、挖矿全流程。
 
 用法：
     BASE_URL=http://127.0.0.1:8000 python3 scripts/trial_run.py
 退出码 0 表示全部检查通过。
 """
 import concurrent.futures
+import hashlib
 import os
 import sys
 import time
@@ -45,6 +46,16 @@ def wait_ready(timeout=20):
 
 def bal_map(snap):
     return {m["miner_no"]: m["balance"] for m in snap["miners"]}
+
+
+def solve_nonce(task_no, parent_label, reward, cutoff, prefix="0000"):
+    """按页面公布的规则离线求解：SHA256(任务号|父块|奖励|截止号|nonce)。"""
+    n = 0
+    while True:
+        pre = f"{task_no}|{parent_label}|{reward}|{cutoff}|{n}"
+        if hashlib.sha256(pre.encode("utf-8")).hexdigest().startswith(prefix):
+            return n
+        n += 1
 
 
 def main():
@@ -156,6 +167,82 @@ def main():
     ops = snap["ops"]
     check("操作顺序号单调可查", len(ops) > 0 and all(
         ops[i]["id"] > ops[i + 1]["id"] for i in range(len(ops) - 1)))
+
+    # 10) 挖矿任务全流程：领单 → 搜索/提交 nonce → 出块 → 幂等 → 重置拒收 ------
+    requests.post(f"{BASE}/api/scenario/reorg/reset", timeout=10)
+
+    r = requests.post(f"{BASE}/api/scenario/reorg/mining/claim",
+                      json={"reward_sats": 500}, timeout=10).json()
+    check("领单绑定轮次/链尖/截止号",
+          r.get("task_no") == 1 and r.get("parent_label") == "A3"
+          and r.get("cutoff") == 10 and r.get("round_no", 0) >= 1, str(r))
+
+    r = requests.post(f"{BASE}/api/scenario/reorg/mining/1/progress",
+                      json={"nonce": 12345}, timeout=10).json()
+    check("搜索进度已保存", r.get("progress_nonce") == 12345, str(r))
+
+    bad_nonce = 0
+    while hashlib.sha256(f"1|A3|500|10|{bad_nonce}".encode()).hexdigest().startswith("0000"):
+        bad_nonce += 1
+    bad = requests.post(f"{BASE}/api/scenario/reorg/mining/1/submit",
+                        json={"nonce": bad_nonce}, timeout=10)
+    check("无效 nonce 返回 409 拒收",
+          bad.status_code == 409 and bad.json().get("rejected") is True,
+          f"status={bad.status_code}")
+
+    nonce = solve_nonce(1, "A3", 500, 10)
+    r = requests.post(f"{BASE}/api/scenario/reorg/mining/1/submit",
+                      json={"nonce": nonce}, timeout=10).json()
+    check("有效 nonce 出块并推进链尖",
+          r.get("tip_advanced") is True and r.get("block_label") == "⛏1", str(r))
+    snap = requests.get(f"{BASE}/api/scenario/reorg", timeout=10).json()
+    blk = [b for b in snap["blocks"] if b["label"] == "⛏1"]
+    check("奖励块 ⛏1 在链上且成为链尖",
+          len(blk) == 1 and snap["state"]["tip_label"] == "⛏1"
+          and blk[0]["reward_sats"] == 500 and blk[0]["cutoff"] == 10)
+    check("出块后账本不变量成立", snap["invariant_ok"] is True)
+
+    r = requests.post(f"{BASE}/api/scenario/reorg/mining/1/submit",
+                      json={"nonce": nonce}, timeout=10).json()
+    check("原样重交返回原区块（幂等）",
+          r.get("already_registered") is True and r.get("block_label") == "⛏1", str(r))
+
+    # 切链后提交：父块已非链尖 -> 留在树上，链尖与账本照旧
+    r = requests.post(f"{BASE}/api/scenario/reorg/mining/claim",
+                      json={"reward_sats": 250}, timeout=10).json()
+    check("第二张任务单绑定新链尖 ⛏1",
+          r.get("task_no") == 2 and r.get("parent_label") == "⛏1", str(r))
+    requests.post(f"{BASE}/api/scenario/reorg/tip", json={"label": "C5"}, timeout=10)
+    before = requests.get(f"{BASE}/api/scenario/reorg", timeout=10).json()
+    nonce2 = solve_nonce(2, r["parent_label"], 250, 10)
+    r = requests.post(f"{BASE}/api/scenario/reorg/mining/2/submit",
+                      json={"nonce": nonce2}, timeout=10).json()
+    after = requests.get(f"{BASE}/api/scenario/reorg", timeout=10).json()
+    check("切链后提交：块留树上、链尖不动",
+          r.get("tip_advanced") is False and after["state"]["tip_label"] == "C5",
+          str(r))
+    blk2 = [b for b in after["blocks"] if b["label"] == "⛏2"]
+    check("⛏2 挂在 ⛏1 下且不在主链",
+          len(blk2) == 1 and blk2[0]["on_chain"] is False)
+    check("切链提交后余额不变",
+          bal_map(after) == bal_map(before), str(bal_map(after)))
+
+    # 重置后旧任务的解被拒收
+    requests.post(f"{BASE}/api/scenario/reorg/reset", timeout=10)
+    resp = requests.post(f"{BASE}/api/scenario/reorg/mining/2/submit",
+                         json={"nonce": nonce2}, timeout=10)
+    check("重置后旧任务的解被拒收（404）", resp.status_code == 404,
+          f"status={resp.status_code}")
+    snap = requests.get(f"{BASE}/api/scenario/reorg", timeout=10).json()
+    check("重置后回到初始余额且轮次 +1",
+          bal_map(snap) == {1: 400, 2: 300, 3: 300}
+          and snap["mining"]["round_no"] >= 2, str(snap["mining"]))
+
+    r = requests.get(f"{BASE}/scenario/reorg/mining", timeout=10)
+    check("挖矿页渲染（领单/规则/任务清单）",
+          r.status_code == 200 and "领取挖矿任务" in r.text
+          and "验证规则" in r.text and "任务清单" in r.text,
+          f"status={r.status_code}")
 
     print(f"\n== 结果：{PASS} 通过，{FAIL} 失败 ==")
     return 1 if FAIL else 0

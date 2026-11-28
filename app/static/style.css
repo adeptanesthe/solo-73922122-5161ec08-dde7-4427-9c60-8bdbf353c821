@@ -187,3 +187,10 @@ form.inline { display: inline; }
 .footer-note { color: var(--muted); font-size: 12.5px; text-align: center; margin-top: 26px; }
 .table-scroll { overflow-x: auto; }
 hr.sep { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
+
+/* 挖矿任务卡片 */
+.miner-stats {
+  display: flex; gap: 18px; flex-wrap: wrap; margin-top: 10px;
+  font-size: 12.5px; color: #475569;
+}
+.miner-stats b { color: var(--ink); font-variant-numeric: tabular-nums; }

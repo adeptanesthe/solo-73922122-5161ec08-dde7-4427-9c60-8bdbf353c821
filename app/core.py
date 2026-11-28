@@ -1,11 +1,15 @@
-"""纯领域逻辑：份额窗口、最大余数法分账、主链/确认数计算。
+"""纯领域逻辑：份额窗口、最大余数法分账、主链/确认数计算、挖矿摘要校验。
 
 本模块不依赖 Flask / SQLite，便于单元测试。所有金额均为整数聪。
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
+
+# 挖矿难度：SHA-256 十六进制摘要须以此前缀开头。
+MINING_DIFFICULTY_PREFIX = "0000"
 
 
 def window_sequences(cutoff: Optional[int], n: int) -> List[int]:
@@ -132,3 +136,27 @@ def confirmations(tip_height: int, block_height: int) -> int:
 
 def is_mature(tip_height: int, block_height: int, k: int) -> bool:
     return confirmations(tip_height, block_height) >= int(k)
+
+
+# --------------------------------------------------------------------------- #
+# 挖矿任务：摘要规则（与网页端 JS 实现逐字节一致）
+# --------------------------------------------------------------------------- #
+def mining_preimage(task_no: int, parent_label: str, reward_sats: int,
+                    cutoff: int, nonce: int) -> str:
+    """候选 nonce 的待哈希串：任务号|父块|奖励|份额截止号|nonce。
+
+    五段均为十进制整数 / 区块标签原文，以竖线分隔，不含任何空白。
+    例：1|A3|500|10|12345
+    """
+    return f"{int(task_no)}|{parent_label}|{int(reward_sats)}|{int(cutoff)}|{int(nonce)}"
+
+
+def mining_digest(task_no: int, parent_label: str, reward_sats: int,
+                  cutoff: int, nonce: int) -> str:
+    """SHA-256(UTF-8 编码的待哈希串) 的十六进制摘要。"""
+    pre = mining_preimage(task_no, parent_label, reward_sats, cutoff, nonce)
+    return hashlib.sha256(pre.encode("utf-8")).hexdigest()
+
+
+def digest_meets_difficulty(digest: str, prefix: str = MINING_DIFFICULTY_PREFIX) -> bool:
+    return isinstance(digest, str) and digest.startswith(prefix)
